@@ -35,6 +35,7 @@ jobs:
           go-version-file: go.mod
       - name: Test
         run: |
+          sh -n install.sh
           go test -race ./...
           go vet ./...
       - name: Build release archives
@@ -56,4 +57,4 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS install.sh --verify-tag --generate-notes

@@ -1,11 +1,25 @@
 # LazyDB
 
-Terminal client for PostgreSQL and MongoDB. Browse tables or collections, run queries, and inspect results. Requires Go 1.26+ to build.
+Terminal client for PostgreSQL and MongoDB. Browse tables or collections, run queries, and inspect results.
+
+## Install on Linux
+
+```sh
+curl -fsSL https://github.com/chicuong2412/lazydb/releases/latest/download/install.sh | sh
+```
+
+The installer detects x86-64 or ARM64, verifies the latest release archive against `SHA256SUMS`, and installs to `~/.local/bin` without `sudo`. If it adds that directory to your PATH, open a new terminal to run `lazydb`. Rerun the installer to upgrade.
+
+## Build from source
+
+Requires Go 1.26+.
 
 ```sh
 make build
 ./lazydb
 ```
+
+## Usage
 
 1. Press **a** to add a profile. Fill in the fields or enter a `postgresql://`, `mongodb://`, or `mongodb+srv://` URI. **Database** is optional; PostgreSQL uses `postgres` when no database is configured.
 2. Press **F2** to test the form and **Enter** to save. Select the saved profile and press **Enter** to connect.
