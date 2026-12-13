@@ -21,19 +21,21 @@ const (
 )
 
 type Model struct {
-	manager         connection.Manager
-	profiles        []connection.Profile
-	session         provider.Session
-	active          connection.Profile
-	database        string
-	serverOpen      bool
-	databasesHidden bool
-	databases       []string
-	branches        map[string]*databaseBranch
-	selected        int
-	sideOffset      int
-	gesture         *scrollGesture
-	hover           *tea.Mouse
+	RecordEditor           func() (string, error)
+	PostgresLanguageServer func() (bool, error)
+	manager                connection.Manager
+	profiles               []connection.Profile
+	session                provider.Session
+	active                 connection.Profile
+	database               string
+	serverOpen             bool
+	databasesHidden        bool
+	databases              []string
+	branches               map[string]*databaseBranch
+	selected               int
+	sideOffset             int
+	gesture                *scrollGesture
+	hover                  *tea.Mouse
 
 	panel                                              panel
 	explorerHidden                                     bool
@@ -45,11 +47,16 @@ type Model struct {
 	editor                                             textarea.Model
 	results                                            viewport.Model
 	resultWidth                                        int
+	completion                                         *sqlCompletion
+	catalog                                            map[string][]catalogColumn
+	catalogRequests                                    map[string]*catalogRequest
 	resultColumns                                      []int
 	resultHeader                                       string
 	resultLines                                        []string
 	page, pageSize                                     int
 	cellRow, cellColumn                                int
+	recordSource                                       *recordSource
+	recordEdit                                         *recordEditor
 	form                                               *form
 	dialog                                             string
 	status                                             string
@@ -103,6 +110,8 @@ type finished struct {
 	columnsEnd []int
 	documents  []string
 	preview    bool
+	records    *recordSource
+	saved      bool
 }
 
 type connectRequest struct {

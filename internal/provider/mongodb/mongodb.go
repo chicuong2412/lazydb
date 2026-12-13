@@ -147,6 +147,12 @@ func (s *session) Execute(ctx context.Context, q provider.Query) (*provider.Resu
 		_ = cursor.Close(cleanup)
 	}()
 	result := &provider.Result{Documents: make([]map[string]any, 0)}
+	var snapshots []bson.Raw
+	if collection := editableCollection(command); collection != "" {
+		result.Edit = func(row int) (provider.RecordEdit, error) {
+			return s.documentEdit(q.Database, collection, snapshots[row])
+		}
+	}
 	for cursor.Next(ctx) {
 		if len(result.Documents) == q.Limit() {
 			result.Truncated = true
@@ -157,9 +163,27 @@ func (s *session) Execute(ctx context.Context, q provider.Query) (*provider.Resu
 			return nil, err
 		}
 		result.Documents = append(result.Documents, document)
+		if result.Edit != nil {
+			snapshots = append(snapshots, append(bson.Raw(nil), cursor.Current...))
+		}
 	}
 	if err := cursor.Err(); err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+func editableCollection(command bson.D) string {
+	if len(command) == 0 || command[0].Key != "find" {
+		return ""
+	}
+	for _, field := range command[1:] {
+		switch field.Key {
+		case "filter", "sort", "skip", "limit", "batchSize", "singleBatch", "collation", "hint", "maxTimeMS", "comment":
+		default:
+			return ""
+		}
+	}
+	name, _ := command[0].Value.(string)
+	return name
 }

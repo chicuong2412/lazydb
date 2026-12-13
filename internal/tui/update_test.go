@@ -12,6 +12,45 @@ import (
 	"github.com/yourname/lazydb/internal/provider"
 )
 
+func TestSQLCompletion(t *testing.T) {
+	m := New(connection.Manager{}, nil, 100, 1000)
+	m.resize(60, 18)
+	m.active.Provider = "postgres"
+	m.focus(editorPanel)
+	m.editQuery()
+	m.editor.SetValue("SELECT 'é' fro")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF3})
+	if !strings.Contains(ansi.Strip(m.View().Content), "from · keyword") {
+		t.Fatal("expected FROM in suggestions popup")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if got := m.editor.Value(); got != "SELECT 'é' from" {
+		t.Fatalf("Enter should complete the keyword: %q", got)
+	}
+	for _, text := range []string{"-- SEL", "/* SEL", "'SEL", `"SEL`, "$tag$SEL", "column_SEL"} {
+		if _, items := completionItems(text, len(text), nil); len(items) != 0 {
+			t.Errorf("unexpected suggestions %v for %q", items, text)
+		}
+	}
+	m.catalog = map[string][]catalogColumn{"": {{"public", "users", "name", "text"}, {"public", "users", "nickname", "text"}, {"public", "roles", "notes", "text"}}}
+	draft := "SELECT u.n FROM public.users AS u"
+	m.editor.SetValue(draft)
+	m.editor.SetCursorColumn(len("SELECT u.n"))
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF3})
+	if items := m.completion.items; len(items) != 2 || items[0].text != "name" || items[1].text != "nickname" {
+		t.Fatalf("expected only matching alias columns: %v", items)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if got := m.editor.Value(); got != "SELECT u.nickname FROM public.users AS u" {
+		t.Fatalf("Tab should accept the selected column: %q", got)
+	}
+	query := "SELECT * FROM us"
+	if _, items := completionItems(query, len(query), m.catalog[""]); len(items) == 0 || items[0].text != "public.users" {
+		t.Fatalf("expected matching qualified table: %v", items)
+	}
+}
+
 func TestPostgresRunsStatementAtCursor(t *testing.T) {
 	first := `SELECT 'é;', "one;two", $$a;b$$ /* outer; /* nested; */ done */;`
 	second := `SELECT E'it\';s', 42;`
@@ -173,6 +212,40 @@ type previewSession struct {
 func (s *previewSession) Execute(_ context.Context, q provider.Query) (*provider.Result, error) {
 	s.query = q
 	return &provider.Result{Message: "preview result"}, nil
+}
+
+type schemaSession struct{ provider.Session }
+
+func (schemaSession) Execute(_ context.Context, q provider.Query) (*provider.Result, error) {
+	if q.Database != "app" || q.Text != completionCatalog {
+		return nil, fmt.Errorf("unexpected catalog query for %q", q.Database)
+	}
+	return &provider.Result{Rows: [][]any{{"public", "customers", "customer_id", "integer"}}}, nil
+}
+
+func TestCompletionLoadsCatalogInEditMode(t *testing.T) {
+	m := New(connection.Manager{}, nil, 100, 1000)
+	m.active.Provider, m.database, m.session = "postgres", "app", schemaSession{}
+	m.panel = editorPanel
+	m.editor.SetValue("SELECT * FROM cus")
+	cmd := m.editQuery()
+	m.Update(cmd())
+	if m.completion == nil || len(m.completion.items) == 0 || m.completion.items[0].text != "public.customers" {
+		t.Fatal("table suggestions should appear after the active catalog loads without pressing F3")
+	}
+	for _, tc := range []struct{ draft, key, want string }{
+		{"SELECT", " ", "customer_id"},
+		{"SELECT ", "c", "customer_id"},
+		{"SELECT * FROM customers WHERE", " ", "customer_id"},
+		{"SELECT * FROM customers WHERE ", "c", "customer_id"},
+	} {
+		m.completion = nil
+		m.editor.SetValue(tc.draft)
+		m.Update(tea.KeyPressMsg{Code: rune(tc.key[0]), Text: tc.key})
+		if m.completion == nil || len(m.completion.items) == 0 || m.completion.items[0].text != tc.want {
+			t.Errorf("%q should suggest %s without picking a table first", tc.draft+tc.key, tc.want)
+		}
+	}
 }
 
 func TestPreview(t *testing.T) {

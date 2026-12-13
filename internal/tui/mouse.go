@@ -12,6 +12,10 @@ type scrollGesture struct {
 }
 
 func (m *Model) updateMouse(msg tea.MouseMsg) tea.Cmd {
+	if m.recordEdit != nil && m.dialog == "record" && m.busy == "" && m.width >= 42 && m.height >= 15 {
+		m.updateRecordMouse(msg)
+		return nil
+	}
 	if m.width < 42 || m.height < 15 || m.form != nil || m.dialog != "" || m.busy != "" {
 		m.gesture = nil
 		m.hover = nil

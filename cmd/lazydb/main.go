@@ -42,6 +42,8 @@ func run(limit, maxRows int) error {
 	registry.Register(mongodb.New())
 	manager := connection.Manager{Providers: registry, Store: store, Secrets: config.Secrets{}}
 	model := tui.New(manager, profiles, limit, maxRows)
+	model.RecordEditor = store.RecordEditor
+	model.PostgresLanguageServer = store.PostgresLanguageServer
 	defer model.Close()
 	_, err = tea.NewProgram(model).Run()
 	return err

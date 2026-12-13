@@ -71,6 +71,17 @@ func currentSQL(text string, cursor int) string {
 	return statement
 }
 
+func (m *Model) queryCursor() int {
+	lines := strings.Split(m.editor.Value(), "\n")
+	row := min(m.editor.Line(), len(lines)-1)
+	line := []rune(lines[row])
+	offset := len(string(line[:min(m.editor.Column(), len(line))]))
+	for _, previous := range lines[:row] {
+		offset += len(previous) + 1
+	}
+	return offset
+}
+
 func highlightSQL(view string) string {
 	plain := ansi.Strip(view)
 	colors := make(map[int]string)

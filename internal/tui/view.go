@@ -44,9 +44,13 @@ func (m *Model) resize(w, h int) {
 	m.results.SetWidth(m.rightWidth)
 	m.results.SetHeight(m.resultsHeight)
 	m.revealCell()
+	if m.recordEdit != nil {
+		m.recordEdit.input.SetWidth(m.popupWidth())
+		m.recordEdit.input.SetHeight(m.popupEditHeight())
+	}
 	if m.form != nil {
 		for i := range m.form.inputs {
-			m.form.inputs[i].SetWidth(max(10, w-18))
+			m.form.inputs[i].SetWidth(max(10, min(78, w-4)-13))
 		}
 	}
 }
@@ -113,6 +117,12 @@ func (m *Model) View() tea.View {
 				hint = "i: edit  v: select  F5: run"
 				if m.editing {
 					hint = "Esc: stop editing  F5: run"
+					if m.active.Provider == "postgres" {
+						hint = "F3: suggestions  F5: run"
+						if m.completion != nil && m.busy == "" {
+							hint = "↑/↓: pick  Enter/Tab: use  Esc: close"
+						}
+					}
 				} else if m.visual {
 					hint = "Arrows: select  i: edit  F5: run"
 				}
@@ -120,6 +130,9 @@ func (m *Model) View() tea.View {
 				hint = "j/k: scroll  ←/→: columns"
 				if len(m.resultColumns) > 0 {
 					hint = "Arrows: cell  Ctrl+N/P: page"
+				}
+				if m.recordSource != nil && len(m.resultLines) > 0 {
+					hint = "F7: edit record  " + hint
 				}
 			case len(m.profiles) == 0:
 				hint = "a: add connection"
@@ -133,10 +146,19 @@ func (m *Model) View() tea.View {
 			content += "\n" + surface.Width(m.width).Render(help+"  "+ansi.Truncate(hint+"  Tab: next pane", m.width-len(help)-2, "…"))
 		}
 		content += "\n" + accent.Render(ansi.Truncate(clean(status), m.width, "…"))
+		content = m.completionView(content)
 	}
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeAllMotion
+	if m.width >= 42 && m.height >= 15 && m.dialog == "record" && m.recordEdit != nil && m.busy == "" {
+		if cursor := m.recordEdit.input.Cursor(); cursor != nil {
+			x, y := m.popupOffset(m.popupEditHeight() + 2)
+			cursor.Position.X += x + 1
+			cursor.Position.Y += y + 1
+			v.Cursor = cursor
+		}
+	}
 	if m.panel == editorPanel && m.width >= 42 && m.height >= 15 && m.form == nil && m.dialog == "" {
 		if cursor := m.editor.Cursor(); cursor != nil {
 			cursor.Position.X += m.rightOrigin() + 1
@@ -204,6 +226,7 @@ func (m *Model) resultsBar() string {
 }
 
 func (m *Model) setResult(content string, columnsEnd []int) {
+	m.recordSource = nil
 	m.page = 0
 	m.resultHeader, m.resultLines = "", nil
 	if len(columnsEnd) > 0 {
@@ -222,6 +245,7 @@ func (m *Model) setResult(content string, columnsEnd []int) {
 }
 
 func (m *Model) setDocuments(documents []string) {
+	m.recordSource = nil
 	m.page, m.resultColumns = 0, nil
 	m.resultHeader, m.resultLines = "", documents
 	if len(documents) == 0 {
@@ -372,7 +396,38 @@ func (m *Model) sidebar(rows []treeNode) string {
 	return strings.Join(lines, "\n")
 }
 
+func (m *Model) popupWidth() int      { return max(1, min(78, m.width-4)) }
+func (m *Model) popupEditHeight() int { return max(1, m.height-9) }
+
+func (m *Model) popupOffset(rows int) (int, int) {
+	return max(0, (m.width-m.popupWidth()-2)/2), max(0, (m.height-rows-3)/2)
+}
+
+func (m *Model) popup(title, body string, rows int) string {
+	x, y := m.popupOffset(rows)
+	box := paneBox(title, body, m.popupWidth(), rows, true)
+	indent := strings.Repeat(" ", x)
+	return strings.Repeat("\n", y) + indent + strings.ReplaceAll(box, "\n", "\n"+indent)
+}
+
 func (m *Model) dialogView() string {
+	if m.recordEdit != nil {
+		label := clean(m.recordEdit.Label)
+		if m.dialog == "external-editor" {
+			return m.popup("Opening external editor", label, 1)
+		}
+		if m.busy != "" {
+			return m.popup("Save record", label+"\nCtrl+C: cancel", 2)
+		}
+		if m.dialog == "save-record" {
+			return m.popup("Save changes to one record?", label+"\nF2: confirm  Esc: back", 2)
+		}
+		hint := recordSyntax(m.recordEdit.input.Value())
+		if hint == "" {
+			hint = "JSON syntax OK"
+		}
+		return m.popup("Edit JSON: "+label, m.recordEdit.input.View()+"\n"+clean(hint)+"\nF2: review · F4: editor · Esc: back", m.popupEditHeight()+2)
+	}
 	if m.form != nil {
 		f := m.form
 		if f.request != nil {
@@ -380,21 +435,21 @@ func (m *Model) dialogView() string {
 			if f.request.profile.SecretKind == "uri" {
 				label = "Full URI"
 			}
-			return clean(f.request.profile.Name) + "\n" + label + ": " + f.inputs[0].View() + "\nEnter: submit   Esc: cancel"
+			return m.popup(clean(f.request.profile.Name), label+": "+f.inputs[0].View()+"\nEnter: submit   Esc: cancel", 2)
 		}
 		title := "Add connection"
 		if f.profile.ID != "" {
 			title = "Edit connection"
 		}
-		lines := []string{title, "Tab: field  Enter: save  F2: test  Esc: close"}
+		lines := []string{"Tab: field  Enter: save  F2: test", "Esc: close"}
 		for i, input := range f.inputs {
 			label := fmt.Sprintf("  %-10s", labels[i])
 			if i == f.field {
 				label = focusStyle.Render(fmt.Sprintf("> %-10s", labels[i]))
 			}
-			lines = append(lines, ansi.Truncate(label+" "+input.View(), m.width, "…"))
+			lines = append(lines, label+" "+input.View())
 		}
-		return strings.Join(lines, "\n")
+		return m.popup(title, strings.Join(lines, "\n"), len(lines))
 	}
 	if m.dialog == "remove" {
 		node, _ := m.selectedNode(m.treeRows())
@@ -404,12 +459,13 @@ func (m *Model) dialogView() string {
 		"e/q/r: Explorer / Query / Results",
 		"Ctrl+E: toggle Explorer",
 		"Ctrl+Q/R: expand Query / Results",
-		"i: edit  v: select  Esc: navigate",
+		"i: edit  v: select  F3: SQL suggestion",
 		"Ctrl+N/P: next / previous page",
 		"Ctrl+F/L: first / last page  p: size",
 		"a/E/d/t: add / edit / remove / test",
 		"Enter: toggle branch  R: refresh",
 		"F5: run  s: query top 100  F6: preview",
+		"F7: edit selected record as JSON",
 		"Ctrl+C: cancel query or quit",
 		"Esc / ? / F1: close help",
 	}, "\n"), m.width-2, m.height-3, true)

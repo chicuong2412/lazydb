@@ -101,6 +101,10 @@ func (s *session) ListColumns(ctx context.Context, database string, object provi
 }
 
 func (s *session) Execute(ctx context.Context, q provider.Query) (*provider.Result, error) {
+	return s.execute(ctx, q, nil)
+}
+
+func (s *session) execute(ctx context.Context, q provider.Query, preview *provider.Object) (*provider.Result, error) {
 	pool, closePool, err := s.databasePool(ctx, q.Database)
 	if err != nil {
 		return nil, err
@@ -118,6 +122,23 @@ func (s *session) Execute(ctx context.Context, q provider.Query) (*provider.Resu
 
 	queryCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if preview == nil {
+		if table, from := editableTable(q.Text); table != "" {
+			var object provider.Object
+			err := tx.QueryRow(queryCtx, `SELECT n.nspname, c.relname
+				FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+				WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind IN ('r', 'p')
+				AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_temp_%'`, pgx.QueryExecModeExec, table).Scan(&object.Schema, &object.Name)
+			if err == nil {
+				// Qualify system columns so references in subqueries cannot change their source.
+				name := pgx.Identifier{object.Name}.Sanitize()
+				q.Text = "SELECT *, " + name + ".tableoid, " + name + ".ctid, " + name + ".xmin " + q.Text[from:]
+				preview = &object
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return nil, err
+			}
+		}
+	}
 	// Extended protocol accepts one statement, even if the URI selects simple protocol.
 	rows, err := tx.Query(queryCtx, q.Text, pgx.QueryExecModeExec)
 	if err != nil {
@@ -125,7 +146,15 @@ func (s *session) Execute(ctx context.Context, q provider.Query) (*provider.Resu
 	}
 	defer rows.Close()
 	result := &provider.Result{}
-	for _, field := range rows.FieldDescriptions() {
+	fields := rows.FieldDescriptions()
+	var snapshots [][]*string
+	if preview != nil && len(fields) >= 3 && fields[len(fields)-3].Name == "tableoid" && fields[len(fields)-2].Name == "ctid" && fields[len(fields)-1].Name == "xmin" {
+		fields = fields[:len(fields)-3]
+		result.Edit = func(row int) (provider.RecordEdit, error) {
+			return s.rowEdit(q.Database, *preview, result.Columns, snapshots[row]), nil
+		}
+	}
+	for _, field := range fields {
 		result.Columns = append(result.Columns, field.Name)
 	}
 	for rows.Next() {
@@ -140,7 +169,18 @@ func (s *session) Execute(ctx context.Context, q provider.Query) (*provider.Resu
 			cancel()
 			return nil, err
 		}
-		result.Rows = append(result.Rows, values)
+		if result.Edit != nil {
+			raw := rows.RawValues()
+			texts := make([]*string, len(raw))
+			for i, value := range raw {
+				if value != nil {
+					text := string(value)
+					texts[i] = &text
+				}
+			}
+			snapshots = append(snapshots, texts)
+		}
+		result.Rows = append(result.Rows, values[:len(fields)])
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

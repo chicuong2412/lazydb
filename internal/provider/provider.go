@@ -32,6 +32,15 @@ type ColumnLister interface {
 	ListColumns(context.Context, string, Object) ([]Column, error)
 }
 
+type RecordPreviewer interface {
+	Preview(context.Context, string, Object, int) (*Result, error)
+}
+
+type RecordEdit struct {
+	Label, Text string
+	Save        func(context.Context, string) error
+}
+
 type Query struct {
 	Database string
 	Text     string
@@ -52,4 +61,5 @@ type Result struct {
 	RowsAffected int64
 	Truncated    bool
 	Message      string
+	Edit         func(row int) (RecordEdit, error)
 }

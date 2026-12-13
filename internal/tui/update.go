@@ -21,6 +21,42 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resize(msg.Width, msg.Height)
 	case finished:
 		return m, m.finish(msg)
+	case catalogLoaded:
+		if m.catalogRequests[msg.database] != msg.request {
+			return m, nil
+		}
+		delete(m.catalogRequests, msg.database)
+		if msg.err != nil {
+			if m.database == msg.database && m.editing {
+				m.status = "SQL catalog unavailable: " + msg.err.Error()
+			}
+		} else {
+			if m.catalog == nil {
+				m.catalog = make(map[string][]catalogColumn)
+			}
+			m.catalog[msg.database] = msg.columns
+			if m.database == msg.database && m.editing && m.panel == editorPanel && m.dialog == "" && m.form == nil {
+				if m.completion != nil {
+					m.refreshCompletion(m.completion.serverItems)
+				} else {
+					m.autoComplete()
+				}
+			}
+		}
+		return m, nil
+	case serverCompletions:
+		if m.completion != msg.list {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.status = "Postgres Language Server unavailable; showing built-in suggestions"
+		} else {
+			m.refreshCompletion(msg.items)
+		}
+		return m, nil
+	case recordDraft:
+		m.finishRecordDraft(msg)
+		return m, nil
 	case tea.MouseMsg:
 		return m, m.updateMouse(msg)
 	case tea.KeyPressMsg:
@@ -50,23 +86,41 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.recordEdit != nil {
+			return m, m.updateRecordEditor(msg)
+		}
 		if m.form != nil {
 			return m, m.updateForm(msg)
 		}
 		if m.dialog != "" {
 			return m, m.updateDialog(key)
 		}
+		if handled, cmd := m.completeKey(key); handled {
+			return m, cmd
+		}
 		if handled, cmd := m.shortcut(key); handled {
 			return m, cmd
 		}
 	}
 	var cmd tea.Cmd
-	if m.form != nil {
+	if m.recordEdit != nil && m.dialog == "record" && m.busy == "" {
+		m.recordEdit.input, cmd = m.recordEdit.input.Update(msg)
+	} else if m.form != nil {
 		f := m.form
 		f.inputs[f.field], cmd = f.inputs[f.field].Update(msg)
 	} else if m.editing && m.dialog == "" {
+		before, line, column := m.editor.Value(), m.editor.Line(), m.editor.Column()
 		m.editor, cmd = m.editor.Update(msg)
-	} else if m.panel == resultsPanel {
+		if m.completion != nil {
+			if m.editor.HasSelection() {
+				m.completion = nil
+			} else if before != m.editor.Value() || line != m.editor.Line() || column != m.editor.Column() {
+				m.resetCompletion()
+			}
+		} else if key, ok := msg.(tea.KeyPressMsg); ok && key.Text != "" && m.busy == "" && m.active.Provider == "postgres" {
+			m.autoComplete()
+		}
+	} else if m.panel == resultsPanel && m.dialog == "" {
 		m.results, cmd = m.results.Update(msg)
 	}
 	return m, cmd
@@ -75,6 +129,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) finish(out finished) tea.Cmd {
 	m.busy, m.cancel = "", nil
 	if out.session != nil {
+		m.catalog, m.catalogRequests = nil, nil
 		m.session, m.active = out.session, out.request.profile
 		m.database, m.serverOpen, m.databases = m.active.Database, true, nil
 		m.databasesHidden = false
@@ -89,6 +144,12 @@ func (m *Model) finish(out finished) tea.Cmd {
 	}
 	if m.quitting {
 		return tea.Quit
+	}
+	if out.saved {
+		source := m.recordSource
+		m.recordEdit, m.dialog = nil, ""
+		m.setResult("Record saved; refreshing results…", nil)
+		return m.runPreview(source, true)
 	}
 	if out.err != nil {
 		m.status = out.err.Error()
@@ -124,6 +185,7 @@ func (m *Model) finish(out finished) tea.Cmd {
 		m.form = nil
 	}
 	if out.removed != "" && out.removed == m.active.ID {
+		m.catalog, m.catalogRequests = nil, nil
 		m.session, m.active, m.database, m.serverOpen = nil, connection.Profile{}, "", false
 		m.databases, m.branches = nil, nil
 		m.setResult("", nil)
@@ -152,6 +214,7 @@ func (m *Model) finish(out finished) tea.Cmd {
 		} else {
 			m.setResult(out.result, out.columnsEnd)
 		}
+		m.recordSource = out.records
 		if out.preview {
 			return m.focus(resultsPanel)
 		}
@@ -198,6 +261,15 @@ func (m *Model) shortcut(key string) (bool, tea.Cmd) {
 		return true, m.focus(target)
 	case "f5":
 		return true, m.execute()
+	case "f7":
+		if len(m.resultLines) == 0 {
+			m.status = "Run a query or preview with records first"
+			return true, nil
+		}
+		if m.recordSource != nil && m.panel != resultsPanel {
+			m.focus(resultsPanel)
+		}
+		return true, m.openRecordEditor()
 	case "f6", "s":
 		if key == "s" && m.editing {
 			return false, nil
@@ -215,6 +287,9 @@ func (m *Model) shortcut(key string) (bool, tea.Cmd) {
 		query := objectQuery(m.active.Provider, node.object, limit)
 		if key == "s" {
 			m.editor.SetValue(query)
+		}
+		if _, ok := m.session.(provider.RecordPreviewer); ok {
+			return true, m.runPreview(&recordSource{database: node.database, object: node.object, limit: limit}, false)
 		}
 		return true, m.runQuery(query, limit, true)
 	}
@@ -377,6 +452,7 @@ func (m *Model) shortcut(key string) (bool, tea.Cmd) {
 }
 
 func (m *Model) focus(p panel) tea.Cmd {
+	m.completion = nil
 	m.panel = p
 	m.editing = false
 	m.visual = p == editorPanel
@@ -404,7 +480,7 @@ func (m *Model) editQuery() tea.Cmd {
 	m.visual = false
 	m.editor.ClearSelection()
 	m.editing = true
-	return m.editor.Focus()
+	return tea.Batch(m.editor.Focus(), m.loadCompletionCatalog())
 }
 
 func (m *Model) moveQueryCursor(key string) tea.Cmd {
@@ -463,15 +539,7 @@ func (m *Model) execute() tea.Cmd {
 	if m.editor.HasSelection() {
 		text = strings.TrimSpace(m.editor.SelectedText())
 	} else if m.active.Provider == "postgres" {
-		draft := m.editor.Value()
-		lines := strings.Split(draft, "\n")
-		row := min(m.editor.Line(), len(lines)-1)
-		line := []rune(lines[row])
-		offset := len(string(line[:min(m.editor.Column(), len(line))]))
-		for _, previous := range lines[:row] {
-			offset += len(previous) + 1
-		}
-		text = currentSQL(draft, offset)
+		text = currentSQL(m.editor.Value(), m.queryCursor())
 	}
 	if text == "" {
 		m.status = "Enter a query first"
@@ -483,12 +551,25 @@ func (m *Model) execute() tea.Cmd {
 func (m *Model) runQuery(text string, limit int, preview bool) tea.Cmd {
 	s := m.session
 	q := provider.Query{Database: m.database, Text: text, MaxRows: limit}
-	return m.start("Running query", 30*time.Second, func(ctx context.Context) finished {
+	return m.loadResult(preview, &recordSource{query: &q}, false, func(ctx context.Context) (*provider.Result, error) {
+		return s.Execute(ctx, q)
+	})
+}
+
+func (m *Model) loadResult(preview bool, source *recordSource, saved bool, load func(context.Context) (*provider.Result, error)) tea.Cmd {
+	label := "Running query"
+	if saved {
+		label = "Record saved; refreshing results"
+	}
+	return m.start(label, 30*time.Second, func(ctx context.Context) finished {
 		started := time.Now()
-		result, err := s.Execute(ctx, q)
+		result, err := load(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				err = ctx.Err()
+			}
+			if saved {
+				err = fmt.Errorf("record saved; could not refresh results: %w", err)
 			}
 			return finished{err: err}
 		}
@@ -504,8 +585,20 @@ func (m *Model) runQuery(text string, limit int, preview bool) tea.Cmd {
 			status = result.Message
 		}
 		out := finished{hasResult: true, status: status, preview: preview}
+		if saved {
+			out.status = "Record saved · " + out.status
+		}
+		if result.Edit != nil && source != nil {
+			copy := *source
+			copy.edit = result.Edit
+			out.records = &copy
+		}
 		if result.Documents != nil {
-			out.documents = renderDocuments(result.Documents)
+			if out.records != nil {
+				out.result, out.columnsEnd = renderResult(documentRows(result.Documents))
+			} else {
+				out.documents = renderDocuments(result.Documents)
+			}
 		} else {
 			out.result, out.columnsEnd = renderResult(result)
 		}
@@ -515,7 +608,7 @@ func (m *Model) runQuery(text string, limit int, preview bool) tea.Cmd {
 
 func (m *Model) focusForm() tea.Cmd {
 	for i := range m.form.inputs {
-		m.form.inputs[i].SetWidth(max(10, m.width-18))
+		m.form.inputs[i].SetWidth(max(10, min(78, m.width-4)-13))
 	}
 	return m.form.focus(0)
 }

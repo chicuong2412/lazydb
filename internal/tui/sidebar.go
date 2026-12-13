@@ -249,6 +249,8 @@ func (m *Model) loadDatabases() tea.Cmd {
 }
 
 func (m *Model) loadObjects(database string) tea.Cmd {
+	delete(m.catalog, database)
+	delete(m.catalogRequests, database)
 	s := m.session
 	return m.start("Loading tables / collections", connection.ConnectTimeout, func(ctx context.Context) finished {
 		objects, err := s.ListObjects(ctx, database)
