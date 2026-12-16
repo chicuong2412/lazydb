@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -30,7 +27,19 @@ type recordEditor struct {
 	provider.RecordEdit
 	input     textarea.Model
 	selecting bool
+	expanded  bool
+	mode      recordMode
+	pendingG  bool
+	yank      string
 }
+
+type recordMode string
+
+const (
+	recordNormal recordMode = "Normal"
+	recordInsert recordMode = "Insert"
+	recordVisual recordMode = "Visual"
+)
 
 func recordSyntax(draft string) string {
 	var object struct{}
@@ -66,14 +75,81 @@ func recordSyntax(draft string) string {
 	return ""
 }
 
-func (m *Model) updateRecordMouse(msg tea.MouseMsg) {
+type recordButton struct {
+	label string
+	key   rune
+}
+
+const recordFooterRows = 3  // JSON validation, buttons, keyboard shortcuts
+const recordConfirmRows = 3 // Record label, buttons, keyboard shortcuts
+
+func (m *Model) recordButtons() []recordButton {
+	if m.dialog == "save-record" {
+		return []recordButton{{"Save", tea.KeyF2}, {"Back", tea.KeyEsc}}
+	}
+	resize := "Expand"
+	if m.recordEdit.expanded {
+		resize = "Shrink"
+	}
+	buttons := []recordButton{{"Review", tea.KeyF2}, {resize, tea.KeyF4}}
+	if m.recordEdit.mode == recordNormal {
+		return append(buttons, recordButton{"Insert", 'i'}, recordButton{"Close", tea.KeyEsc})
+	}
+	return append(buttons, recordButton{"Normal", tea.KeyEsc})
+}
+
+func (m *Model) recordButtonsView() string {
+	var labels []string
+	for _, button := range m.recordButtons() {
+		labels = append(labels, accent.Render("["+button.label+"]"))
+	}
+	return strings.Join(labels, " ")
+}
+
+func (m *Model) clickRecordButton(pos tea.Mouse) tea.Cmd {
+	x, y, _, height := m.recordEditorBounds()
+	if m.dialog == "save-record" {
+		x, y = m.popupOffset(recordConfirmRows)
+		height = 0
+	}
+	if pos.Y != y+height+2 || pos.X <= x {
+		return nil
+	}
+	column := pos.X - x - 1
+	for _, button := range m.recordButtons() {
+		width := len(button.label) + 2
+		if column < width {
+			return m.updateRecordEditor(tea.KeyPressMsg{Code: button.key})
+		}
+		column -= width
+		if column == 0 { // space between buttons
+			return nil
+		}
+		column--
+	}
+	return nil
+}
+
+func (m *Model) updateRecordMouse(msg tea.MouseMsg) tea.Cmd {
+	if click, ok := msg.(tea.MouseClickMsg); ok && click.Button == tea.MouseLeft {
+		if m.dialog == "save-record" {
+			return m.clickRecordButton(click.Mouse())
+		}
+		_, y, _, height := m.recordEditorBounds()
+		if click.Y == y+height+2 {
+			return m.clickRecordButton(click.Mouse())
+		}
+	}
+	if m.dialog != "record" {
+		return nil
+	}
 	edit := m.recordEdit
-	x, y := m.popupOffset(m.popupEditHeight() + 2)
+	x, y, width, height := m.recordEditorBounds()
 	pos := msg.Mouse()
 	x, y = pos.X-x-1, pos.Y-y-1
 	switch msg := msg.(type) {
 	case tea.MouseClickMsg:
-		if msg.Button == tea.MouseLeft && x >= 0 && x < m.popupWidth() && y >= 0 && y < m.popupEditHeight() {
+		if msg.Button == tea.MouseLeft && x >= 0 && x < width && y >= 0 && y < height {
 			edit.input.BeginSelection(x, y)
 			edit.selecting = true
 		}
@@ -85,9 +161,15 @@ func (m *Model) updateRecordMouse(msg tea.MouseMsg) {
 		if edit.selecting && msg.Button == tea.MouseLeft {
 			edit.input.EndSelection()
 			edit.selecting = false
+			edit.pendingG = false
+			if edit.input.HasSelection() {
+				edit.mode = recordVisual
+			} else if edit.mode == recordVisual {
+				edit.mode = recordNormal
+			}
 		}
 	case tea.MouseWheelMsg:
-		if x >= 0 && x < m.popupWidth() && y >= 0 && y < m.popupEditHeight() {
+		if x >= 0 && x < width && y >= 0 && y < height {
 			for range 3 {
 				switch msg.Button {
 				case tea.MouseWheelUp:
@@ -98,11 +180,22 @@ func (m *Model) updateRecordMouse(msg tea.MouseMsg) {
 			}
 		}
 	}
+	return nil
 }
 
-type recordDraft struct {
-	text string
-	err  error
+func (m *Model) recordEditorBounds() (x, y, width, height int) {
+	if m.recordEdit.expanded {
+		return 0, 0, max(1, m.width-2), max(1, m.height-recordFooterRows-3)
+	}
+	height = m.popupEditHeight()
+	x, y = m.popupOffset(height + recordFooterRows)
+	return x, y, m.popupWidth(), height
+}
+
+func (m *Model) resizeRecordEditor() {
+	_, _, width, height := m.recordEditorBounds()
+	m.recordEdit.input.SetWidth(width)
+	m.recordEdit.input.SetHeight(height)
 }
 
 func (m *Model) runPreview(source *recordSource, saved bool) tea.Cmd {
@@ -157,91 +250,31 @@ func (m *Model) openRecordEditor() tea.Cmd {
 		return nil
 	}
 	input.MoveToBegin()
-	m.recordEdit, m.dialog, m.status = &recordEditor{RecordEdit: edit, input: input}, "record", ""
+	m.recordEdit, m.dialog, m.status = &recordEditor{RecordEdit: edit, input: input, mode: recordNormal}, "record", ""
 	return m.recordEdit.input.Focus()
 }
 
-func (m *Model) launchRecordEditor() tea.Cmd {
-	edit := m.recordEdit
-	editor := "vim"
-	if m.RecordEditor != nil {
-		var err error
-		editor, err = m.RecordEditor()
-		if err != nil {
-			m.status = err.Error()
-			return nil
-		}
-	}
-	cmd, err := externalRecordEditor(editor, edit.input.Value())
-	if err != nil {
-		m.finishRecordDraft(recordDraft{err: err})
-		return nil
-	}
-	m.dialog, m.status = "external-editor", ""
-	return cmd
-}
-
-func externalRecordEditor(editor, draft string) (tea.Cmd, error) {
-	path, err := exec.LookPath(editor)
-	if err != nil {
-		return nil, fmt.Errorf("install %s or choose another editor in config.yml", editor)
-	}
-	dir, err := os.MkdirTemp("", "lazydb-edit-")
-	if err != nil {
-		return nil, err
-	}
-	file := filepath.Join(dir, "record.json")
-	if err := os.WriteFile(file, []byte(draft+"\n"), 0600); err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, err
-	}
-	args := []string{"-I"}
-	if editor == "vim" {
-		args = []string{"-u", "NONE", "-i", "NONE", "-n"}
-	}
-	return tea.ExecProcess(exec.Command(path, append(args, file)...), func(err error) tea.Msg {
-		defer os.RemoveAll(dir)
-		if err != nil {
-			return recordDraft{err: errors.New("editor exited unsuccessfully")}
-		}
-		data, err := os.ReadFile(file)
-		return recordDraft{text: strings.TrimSpace(string(data)), err: err}
-	}), nil
-}
-
-func (m *Model) finishRecordDraft(out recordDraft) {
-	if m.recordEdit == nil {
-		return
-	}
-	m.dialog = "record"
-	if out.err != nil {
-		m.status = out.err.Error()
-		return
-	}
-	input := m.recordEdit.input
-	input.SetValue(out.text)
-	if input.Value() != out.text {
-		m.status = "Updated draft contains text the popup cannot preserve"
-		return
-	}
-	input.MoveToBegin()
-	m.recordEdit.input, m.status = input, ""
-}
-
 func (m *Model) updateRecordEditor(msg tea.KeyPressMsg) tea.Cmd {
-	if m.dialog == "external-editor" {
-		return nil
-	}
 	edit := m.recordEdit
-	switch msg.String() {
+	key := msg.String()
+	if key != "g" {
+		edit.pendingG = false
+	}
+	switch key {
 	case "esc":
 		if m.dialog == "save-record" {
 			m.dialog = "record"
+		} else if edit.mode != recordNormal {
+			edit.mode = recordNormal
+			edit.input.ClearSelection()
 		} else {
 			m.recordEdit, m.dialog, m.status = nil, "", "Edit discarded"
 		}
 	case "f4":
-		return m.launchRecordEditor()
+		if m.dialog == "record" {
+			edit.expanded = !edit.expanded
+			m.resizeRecordEditor()
+		}
 	case "f2":
 		draft := edit.input.Value()
 		if hint := recordSyntax(draft); hint != "" {
@@ -268,10 +301,103 @@ func (m *Model) updateRecordEditor(msg tea.KeyPressMsg) tea.Cmd {
 		})
 	default:
 		if m.dialog == "record" {
-			var cmd tea.Cmd
-			edit.input, cmd = edit.input.Update(msg)
-			return cmd
+			return edit.updateKey(msg)
 		}
 	}
 	return nil
+}
+
+func (e *recordEditor) updateKey(msg tea.KeyPressMsg) tea.Cmd {
+	if e.mode == recordInsert {
+		return e.updateInput(msg)
+	}
+
+	var motion tea.KeyPressMsg
+	switch msg.String() {
+	case "h", "left":
+		motion.Code = tea.KeyLeft
+	case "j", "down":
+		motion.Code = tea.KeyDown
+	case "k", "up":
+		motion.Code = tea.KeyUp
+	case "l", "right":
+		motion.Code = tea.KeyRight
+	case "w":
+		motion = tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModAlt}
+	case "b":
+		motion = tea.KeyPressMsg{Code: tea.KeyLeft, Mod: tea.ModAlt}
+	}
+	if motion.Code != 0 {
+		if e.mode == recordVisual {
+			motion.Mod |= tea.ModShift
+		}
+		return e.updateInput(motion)
+	}
+
+	if e.mode == recordVisual {
+		switch msg.String() {
+		case "d", "x", "y":
+			e.mode = recordNormal
+			if e.input.HasSelection() {
+				e.yank = e.input.SelectedText()
+				if msg.String() != "y" {
+					return e.updateInput(tea.KeyPressMsg{Code: tea.KeyDelete})
+				}
+			}
+			e.input.ClearSelection()
+		}
+		return nil
+	}
+
+	switch msg.String() {
+	case "a":
+		e.mode = recordInsert
+		if !e.atLineEnd() {
+			return e.updateInput(tea.KeyPressMsg{Code: tea.KeyRight})
+		}
+	case "i":
+		e.mode = recordInsert
+	case "v":
+		e.mode = recordVisual
+	case "0", "home":
+		return e.updateInput(tea.KeyPressMsg{Code: tea.KeyHome})
+	case "$", "end":
+		return e.updateInput(tea.KeyPressMsg{Code: tea.KeyEnd})
+	case "g":
+		e.pendingG = !e.pendingG
+		if !e.pendingG {
+			e.input.MoveToBegin()
+		}
+	case "G":
+		e.input.MoveToEnd()
+	case "x":
+		if !e.atLineEnd() {
+			cmd := e.updateInput(tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModShift})
+			e.yank = e.input.SelectedText()
+			return tea.Batch(cmd, e.updateInput(tea.KeyPressMsg{Code: tea.KeyDelete}))
+		}
+	case "p":
+		if e.yank != "" {
+			var move tea.Cmd
+			if !e.atLineEnd() {
+				move = e.updateInput(tea.KeyPressMsg{Code: tea.KeyRight})
+			}
+			return tea.Batch(move, e.updateInput(tea.PasteMsg{Content: e.yank}))
+		}
+	case "pgup", "pgdown":
+		return e.updateInput(msg)
+	}
+	return nil
+}
+
+func (e *recordEditor) atLineEnd() bool {
+	end := e.input
+	end.CursorEnd()
+	return e.input.Column() == end.Column()
+}
+
+func (e *recordEditor) updateInput(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	e.input, cmd = e.input.Update(msg)
+	return cmd
 }

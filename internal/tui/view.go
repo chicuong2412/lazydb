@@ -31,22 +31,25 @@ func (m *Model) resize(w, h int) {
 	m.width, m.height = w, h
 	m.sideWidth = min(38, max(14, w/3-2))
 	m.rightWidth = max(1, w-m.rightOrigin()-2)
-	m.editorHeight = max(2, (h-layoutRows)/4)
-	m.resultsHeight = max(1, h-layoutRows-m.editorHeight)
-	switch m.expandedPane {
-	case editorPanel:
-		m.editorHeight = max(1, h-5)
-	case resultsPanel:
-		m.resultsHeight = max(1, h-7)
+	paneHeight := h - tabRow
+	m.editorHeight = max(2, (paneHeight-layoutRows)/4)
+	m.resultsHeight = max(1, paneHeight-layoutRows-m.editorHeight)
+	switch {
+	case m.resultsOnly():
+		m.resultsHeight = max(1, paneHeight-7)
+	case m.expandedPane == editorPanel:
+		m.editorHeight = max(1, paneHeight-5)
 	}
 	m.editor.SetWidth(m.rightWidth)
 	m.editor.SetHeight(m.editorHeight)
+	resultSizeChanged := m.results.Width() != m.rightWidth || m.results.Height() != m.resultsHeight
 	m.results.SetWidth(m.rightWidth)
 	m.results.SetHeight(m.resultsHeight)
-	m.revealCell()
+	if resultSizeChanged {
+		m.revealCell()
+	}
 	if m.recordEdit != nil {
-		m.recordEdit.input.SetWidth(m.popupWidth())
-		m.recordEdit.input.SetHeight(m.popupEditHeight())
+		m.resizeRecordEditor()
 	}
 	if m.form != nil {
 		for i := range m.form.inputs {
@@ -63,10 +66,10 @@ func (m *Model) rightOrigin() int {
 }
 
 func (m *Model) resultsTop() int {
-	if m.expandedPane == resultsPanel {
-		return 1
+	if m.resultsOnly() {
+		return 1 + tabRow
 	}
-	return m.editorHeight + 3
+	return m.editorHeight + 3 + tabRow
 }
 
 func (m *Model) View() tea.View {
@@ -80,11 +83,16 @@ func (m *Model) View() tea.View {
 			content = m.dialogView()
 		} else {
 			heading := "LazyDB  •  Not connected"
-			if m.session != nil {
+			switch {
+			case m.profile.ID != "" && !m.bufferConnected():
+				heading = "LazyDB  •  Reconnect: " + clean(m.profile.Name)
+			case m.session != nil:
 				heading = "LazyDB  •  Connected: " + clean(m.active.Name) + "  [" + clean(m.active.Provider) + "]"
-				if m.database != "" {
-					heading += "  /  " + clean(m.database)
-				}
+			}
+			if m.database != "" {
+				heading += "  /  " + clean(m.database)
+			} else if m.bufferConnected() && m.active.Provider == "postgres" {
+				heading += "  /  default database"
 			}
 			rows := m.treeRows()
 			node, _ := m.selectedNode(rows)
@@ -98,12 +106,13 @@ func (m *Model) View() tea.View {
 			resultBody := m.resultView() + "\n" + m.resultsBar() + "\n" + m.pagerView()
 			results := paneBox("[r] Results", resultBody, m.rightWidth, m.resultsHeight+2, m.panel == resultsPanel)
 			panes := editor + "\n" + results
-			switch m.expandedPane {
-			case editorPanel:
-				panes = editor
-			case resultsPanel:
+			switch {
+			case m.resultsOnly():
 				panes = results
+			case m.expandedPane == editorPanel:
+				panes = editor
 			}
+			panes = m.tabsView() + "\n" + panes
 			if !m.explorerHidden {
 				left := paneBox("[e] Explorer", m.sidebar(rows), m.sideWidth, m.height-5, m.panel == sidebarPanel)
 				panes = lipgloss.JoinHorizontal(lipgloss.Top, left, panes)
@@ -131,7 +140,7 @@ func (m *Model) View() tea.View {
 				if len(m.resultColumns) > 0 {
 					hint = "Arrows: cell  Ctrl+N/P: page"
 				}
-				if m.recordSource != nil && len(m.resultLines) > 0 {
+				if m.canEditResult() {
 					hint = "F7: edit record  " + hint
 				}
 			case len(m.profiles) == 0:
@@ -143,7 +152,7 @@ func (m *Model) View() tea.View {
 			if m.editing {
 				help = "F1: help"
 			}
-			content += "\n" + surface.Width(m.width).Render(help+"  "+ansi.Truncate(hint+"  Tab: next pane", m.width-len(help)-2, "…"))
+			content += "\n" + surface.Width(m.width).Render(help+"  "+ansi.Truncate(hint+"  Ctrl+T: new tab  Tab: next pane", m.width-len(help)-2, "…"))
 		}
 		content += "\n" + accent.Render(ansi.Truncate(clean(status), m.width, "…"))
 		content = m.completionView(content)
@@ -153,7 +162,7 @@ func (m *Model) View() tea.View {
 	v.MouseMode = tea.MouseModeAllMotion
 	if m.width >= 42 && m.height >= 15 && m.dialog == "record" && m.recordEdit != nil && m.busy == "" {
 		if cursor := m.recordEdit.input.Cursor(); cursor != nil {
-			x, y := m.popupOffset(m.popupEditHeight() + 2)
+			x, y, _, _ := m.recordEditorBounds()
 			cursor.Position.X += x + 1
 			cursor.Position.Y += y + 1
 			v.Cursor = cursor
@@ -162,7 +171,7 @@ func (m *Model) View() tea.View {
 	if m.panel == editorPanel && m.width >= 42 && m.height >= 15 && m.form == nil && m.dialog == "" {
 		if cursor := m.editor.Cursor(); cursor != nil {
 			cursor.Position.X += m.rightOrigin() + 1
-			cursor.Position.Y += 2
+			cursor.Position.Y += 2 + tabRow
 			v.Cursor = cursor
 		}
 	}
@@ -179,7 +188,7 @@ func (m *Model) queryView() string {
 		}
 	}
 	view := strings.Join(lines, "\n")
-	if m.active.Provider == "postgres" {
+	if m.profile.Provider == "postgres" || m.profile.ID == "" && m.active.Provider == "postgres" {
 		return highlightSQL(view)
 	}
 	return view
@@ -225,7 +234,7 @@ func (m *Model) resultsBar() string {
 	return track.Render(strings.Repeat(" ", start)) + thumbStyle.Render(strings.Repeat("━", thumb)) + track.Render(strings.Repeat(" ", m.rightWidth-start-thumb))
 }
 
-func (m *Model) setResult(content string, columnsEnd []int) {
+func (m *workspaceBuffer) setResult(content string, columnsEnd []int) {
 	m.recordSource = nil
 	m.page = 0
 	m.resultHeader, m.resultLines = "", nil
@@ -244,7 +253,7 @@ func (m *Model) setResult(content string, columnsEnd []int) {
 	m.setResultContent(content)
 }
 
-func (m *Model) setDocuments(documents []string) {
+func (m *workspaceBuffer) setDocuments(documents []string) {
 	m.recordSource = nil
 	m.page, m.resultColumns = 0, nil
 	m.resultHeader, m.resultLines = "", documents
@@ -255,7 +264,7 @@ func (m *Model) setDocuments(documents []string) {
 	m.showPage()
 }
 
-func (m *Model) setResultContent(content string) {
+func (m *workspaceBuffer) setResultContent(content string) {
 	m.resultWidth = lipgloss.Width(content)
 	m.cellRow, m.cellColumn = 1, 0
 	m.results.SetContent(content)
@@ -397,7 +406,7 @@ func (m *Model) sidebar(rows []treeNode) string {
 }
 
 func (m *Model) popupWidth() int      { return max(1, min(78, m.width-4)) }
-func (m *Model) popupEditHeight() int { return max(1, m.height-9) }
+func (m *Model) popupEditHeight() int { return max(1, m.height-recordFooterRows-7) }
 
 func (m *Model) popupOffset(rows int) (int, int) {
 	return max(0, (m.width-m.popupWidth()-2)/2), max(0, (m.height-rows-3)/2)
@@ -413,20 +422,31 @@ func (m *Model) popup(title, body string, rows int) string {
 func (m *Model) dialogView() string {
 	if m.recordEdit != nil {
 		label := clean(m.recordEdit.Label)
-		if m.dialog == "external-editor" {
-			return m.popup("Opening external editor", label, 1)
-		}
 		if m.busy != "" {
 			return m.popup("Save record", label+"\nCtrl+C: cancel", 2)
 		}
 		if m.dialog == "save-record" {
-			return m.popup("Save changes to one record?", label+"\nF2: confirm  Esc: back", 2)
+			return m.popup("Save changes to one record?", label+"\n"+m.recordButtonsView()+"\nF2: save  Esc: back", recordConfirmRows)
 		}
+		title := fmt.Sprintf("%s · Edit JSON: %s", m.recordEdit.mode, label)
 		hint := recordSyntax(m.recordEdit.input.Value())
 		if hint == "" {
 			hint = "JSON syntax OK"
 		}
-		return m.popup("Edit JSON: "+label, m.recordEdit.input.View()+"\n"+clean(hint)+"\nF2: review · F4: editor · Esc: back", m.popupEditHeight()+2)
+		resize, escape := "expand", "close"
+		if m.recordEdit.expanded {
+			resize = "shrink"
+		}
+		if m.recordEdit.mode != recordNormal {
+			escape = "normal"
+		}
+		shortcuts := "F2: review  F4: " + resize + "  Esc: " + escape
+		body := m.recordEdit.input.View() + "\n" + clean(hint) + "\n" + m.recordButtonsView() + "\n" + shortcuts
+		if m.recordEdit.expanded {
+			_, _, width, height := m.recordEditorBounds()
+			return paneBox(title, body, width, height+recordFooterRows, true)
+		}
+		return m.popup(title, body, m.popupEditHeight()+recordFooterRows)
 	}
 	if m.form != nil {
 		f := m.form
@@ -455,16 +475,19 @@ func (m *Model) dialogView() string {
 		node, _ := m.selectedNode(m.treeRows())
 		return ansi.Truncate("Remove local profile "+clean(m.profiles[node.profile].Name)+"?", m.width, "…") + "\ny: remove   n / Esc: cancel"
 	}
+	if m.dialog == "close-buffer" {
+		return m.popup("Close "+clean(m.pendingClose.title)+"?", "Discard query draft? y: discard  Esc: keep", 1)
+	}
 	return paneBox("Help", strings.Join([]string{
 		"e/q/r: Explorer / Query / Results",
-		"Ctrl+E: toggle Explorer",
-		"Ctrl+Q/R: expand Query / Results",
+		"Ctrl+E/Q/R: toggle / expand panes",
 		"i: edit  v: select  F3: SQL suggestion",
 		"Ctrl+N/P: next / previous page",
-		"Ctrl+F/L: first / last page  p: size",
+		"Ctrl+F/End: first / last page  p: size",
 		"a/E/d/t: add / edit / remove / test",
-		"Enter: toggle branch  R: refresh",
 		"F5: run  s: query top 100  F6: preview",
+		"Ctrl+T/W: new / close tab",
+		"Ctrl+Left/Right: switch tabs",
 		"F7: edit selected record as JSON",
 		"Ctrl+C: cancel query or quit",
 		"Esc / ? / F1: close help",

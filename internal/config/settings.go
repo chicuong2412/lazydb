@@ -9,8 +9,7 @@ import (
 )
 
 type settings struct {
-	Editor                 string `yaml:"editor"`
-	PostgresLanguageServer bool   `yaml:"postgres_language_server"`
+	PostgresLanguageServer bool `yaml:"postgres_language_server"`
 }
 
 func (s Store) settings() (settings, error) {
@@ -28,19 +27,4 @@ func (s Store) settings() (settings, error) {
 func (s Store) PostgresLanguageServer() (bool, error) {
 	cfg, err := s.settings()
 	return cfg.PostgresLanguageServer, err
-}
-
-func (s Store) RecordEditor() (string, error) {
-	cfg, err := s.settings()
-	if err != nil {
-		return "", err
-	}
-	switch cfg.Editor {
-	case "":
-		return "vim", nil
-	case "vim", "nano":
-		return cfg.Editor, nil
-	default:
-		return "", errors.New("config.yml: editor must be vim or nano")
-	}
 }

@@ -27,7 +27,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		delete(m.catalogRequests, msg.database)
 		if msg.err != nil {
-			if m.database == msg.database && m.editing {
+			if m.bufferConnected() && m.database == msg.database && m.editing {
 				m.status = "SQL catalog unavailable: " + msg.err.Error()
 			}
 		} else {
@@ -35,7 +35,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.catalog = make(map[string][]catalogColumn)
 			}
 			m.catalog[msg.database] = msg.columns
-			if m.database == msg.database && m.editing && m.panel == editorPanel && m.dialog == "" && m.form == nil {
+			if m.bufferConnected() && m.database == msg.database && m.editing && m.panel == editorPanel && m.dialog == "" && m.form == nil {
 				if m.completion != nil {
 					m.refreshCompletion(m.completion.serverItems)
 				} else {
@@ -53,9 +53,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.refreshCompletion(msg.items)
 		}
-		return m, nil
-	case recordDraft:
-		m.finishRecordDraft(msg)
 		return m, nil
 	case tea.MouseMsg:
 		return m, m.updateMouse(msg)
@@ -80,6 +77,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 		if m.busy != "" {
+			if m.runningBuffer != nil && m.dialog == "" {
+				if handled, cmd := m.bufferShortcut(key); handled {
+					return m, cmd
+				}
+			}
 			if key == "ctrl+g" && m.form == nil {
 				m.quitting = true
 				m.cancel()
@@ -104,7 +106,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	var cmd tea.Cmd
 	if m.recordEdit != nil && m.dialog == "record" && m.busy == "" {
-		m.recordEdit.input, cmd = m.recordEdit.input.Update(msg)
+		edit := m.recordEdit
+		if _, paste := msg.(tea.PasteMsg); !paste || edit.mode != recordNormal {
+			cmd = edit.updateInput(msg)
+			if paste && edit.mode == recordVisual {
+				edit.mode = recordNormal
+			}
+		}
 	} else if m.form != nil {
 		f := m.form
 		f.inputs[f.field], cmd = f.inputs[f.field].Update(msg)
@@ -117,7 +125,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else if before != m.editor.Value() || line != m.editor.Line() || column != m.editor.Column() {
 				m.resetCompletion()
 			}
-		} else if key, ok := msg.(tea.KeyPressMsg); ok && key.Text != "" && m.busy == "" && m.active.Provider == "postgres" {
+		} else if key, ok := msg.(tea.KeyPressMsg); ok && key.Text != "" && m.busy == "" && m.active.Provider == "postgres" && m.profile.ID == m.active.ID {
 			m.autoComplete()
 		}
 	} else if m.panel == resultsPanel && m.dialog == "" {
@@ -128,19 +136,27 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) finish(out finished) tea.Cmd {
 	m.busy, m.cancel = "", nil
+	if out.buffer != nil {
+		m.runningBuffer = nil
+		if m.quitting {
+			return tea.Quit
+		}
+		return m.finishBufferResult(out)
+	}
+	var activate tea.Cmd
 	if out.session != nil {
 		m.catalog, m.catalogRequests = nil, nil
 		m.session, m.active = out.session, out.request.profile
-		m.database, m.serverOpen, m.databases = m.active.Database, true, nil
+		m.serverOpen, m.databases = true, nil
 		m.databasesHidden = false
 		m.branches = make(map[string]*databaseBranch)
+		activate = m.bindConnection()
 		for i, p := range m.profiles {
 			if p.ID == m.active.ID {
 				m.restoreSelection(treeNode{kind: connectionNode, profile: i})
 				break
 			}
 		}
-		m.setResult("", nil)
 	}
 	if m.quitting {
 		return tea.Quit
@@ -186,13 +202,15 @@ func (m *Model) finish(out finished) tea.Cmd {
 	}
 	if out.removed != "" && out.removed == m.active.ID {
 		m.catalog, m.catalogRequests = nil, nil
-		m.session, m.active, m.database, m.serverOpen = nil, connection.Profile{}, "", false
+		m.session, m.active, m.serverOpen = nil, connection.Profile{}, false
 		m.databases, m.branches = nil, nil
-		m.setResult("", nil)
+		for _, b := range m.buffers {
+			b.recordSource = nil
+		}
 	}
 	if out.session != nil {
 		m.form = nil
-		return m.loadDatabases()
+		return tea.Batch(activate, m.loadDatabases())
 	}
 	if out.listed || out.database != "" {
 		node, _ := m.selectedNode(m.treeRows())
@@ -208,13 +226,24 @@ func (m *Model) finish(out finished) tea.Cmd {
 		}
 		m.restoreSelection(node)
 	}
-	if out.hasResult {
+	return nil
+}
+
+func (m *Model) finishBufferResult(out finished) tea.Cmd {
+	b := out.buffer
+	b.resultStatus = out.status
+	if out.err != nil {
+		b.resultStatus = out.err.Error()
+	} else {
 		if out.documents != nil {
-			m.setDocuments(out.documents)
+			b.setDocuments(out.documents)
 		} else {
-			m.setResult(out.result, out.columnsEnd)
+			b.setResult(out.result, out.columnsEnd)
 		}
-		m.recordSource = out.records
+		b.recordSource = out.records
+	}
+	if b == m.workspaceBuffer {
+		m.status = b.resultStatus
 		if out.preview {
 			return m.focus(resultsPanel)
 		}
@@ -223,6 +252,9 @@ func (m *Model) finish(out finished) tea.Cmd {
 }
 
 func (m *Model) shortcut(key string) (bool, tea.Cmd) {
+	if handled, cmd := m.bufferShortcut(key); handled {
+		return true, cmd
+	}
 	switch key {
 	case "tab", "shift+tab":
 		step := 1
@@ -230,7 +262,7 @@ func (m *Model) shortcut(key string) (bool, tea.Cmd) {
 			step = -1
 		}
 		target := panel((int(m.panel) + step + 3) % 3)
-		if target == sidebarPanel && m.explorerHidden {
+		for (target == sidebarPanel && m.explorerHidden) || (target == editorPanel && m.previewObject != nil) {
 			target = panel((int(target) + step + 3) % 3)
 		}
 		return true, m.focus(target)
@@ -245,6 +277,9 @@ func (m *Model) shortcut(key string) (bool, tea.Cmd) {
 		}
 		return true, nil
 	case "ctrl+q", "ctrl+r":
+		if m.previewObject != nil {
+			return true, m.focus(resultsPanel)
+		}
 		target := editorPanel
 		if key == "ctrl+r" {
 			target = resultsPanel
@@ -262,6 +297,10 @@ func (m *Model) shortcut(key string) (bool, tea.Cmd) {
 	case "f5":
 		return true, m.execute()
 	case "f7":
+		if !m.bufferConnected() {
+			m.status = "Connect to this tab's profile and refresh its results first"
+			return true, nil
+		}
 		if len(m.resultLines) == 0 {
 			m.status = "Run a query or preview with records first"
 			return true, nil
@@ -278,26 +317,22 @@ func (m *Model) shortcut(key string) (bool, tea.Cmd) {
 		if ok && node.kind == columnNode {
 			node = node.parent()
 		}
-		if !ok || node.kind != objectNode {
+		if !ok || node.kind != objectNode || m.session == nil {
 			m.status = "Select a table or collection first"
 			return true, nil
 		}
 		limit := min(provider.DefaultRows, m.maxRows)
-		m.useDatabase(node.database)
+		if key == "f6" {
+			return true, m.openPreview(node, limit)
+		}
+		b := m.addQueryBuffer(node.database, editorPanel)
 		query := objectQuery(m.active.Provider, node.object, limit)
-		if key == "s" {
-			m.editor.SetValue(query)
-		}
-		if _, ok := m.session.(provider.RecordPreviewer); ok {
-			return true, m.runPreview(&recordSource{database: node.database, object: node.object, limit: limit}, false)
-		}
-		return true, m.runQuery(query, limit, true)
+		b.editor.SetValue(query)
+		return true, tea.Batch(m.activateBuffer(b), m.runQuery(query, limit, false))
 	}
 	if m.editing {
 		if key == "esc" {
-			cmd := m.focus(editorPanel)
-			m.visual = false
-			return true, cmd
+			return true, m.focus(editorPanel)
 		}
 		return false, nil
 	}
@@ -363,7 +398,7 @@ func (m *Model) shortcut(key string) (bool, tea.Cmd) {
 		case "ctrl+f":
 			m.changePage(-m.page)
 			return true, nil
-		case "ctrl+l":
+		case "end":
 			m.changePage(m.pageCount() - 1 - m.page)
 			return true, nil
 		}
@@ -452,10 +487,12 @@ func (m *Model) shortcut(key string) (bool, tea.Cmd) {
 }
 
 func (m *Model) focus(p panel) tea.Cmd {
+	if p == editorPanel && m.previewObject != nil {
+		p = resultsPanel
+	}
 	m.completion = nil
 	m.panel = p
-	m.editing = false
-	m.visual = p == editorPanel
+	m.editing, m.visual = false, false
 	m.editor.ClearSelection()
 	m.editor.Blur()
 	if p == sidebarPanel && m.explorerHidden {
@@ -474,6 +511,9 @@ func (m *Model) focus(p panel) tea.Cmd {
 }
 
 func (m *Model) editQuery() tea.Cmd {
+	if m.previewObject != nil {
+		return nil
+	}
 	if m.panel != editorPanel {
 		m.focus(editorPanel)
 	}
@@ -508,12 +548,18 @@ func (m *Model) moveQueryCursor(key string) tea.Cmd {
 	return cmd
 }
 
-func (m *Model) selectObject(object provider.Object) tea.Cmd {
-	if strings.TrimSpace(m.editor.Value()) == "" {
-		m.editor.SetValue(objectQuery(m.active.Provider, object, min(provider.DefaultRows, m.maxRows)))
+func (m *Model) selectObject(database string, object provider.Object) tea.Cmd {
+	buffer := m.workspaceBuffer
+	if !m.bufferConnected() || m.database != database || m.previewObject != nil {
+		buffer = m.addQueryBuffer(database, editorPanel)
 	}
-	m.focus(editorPanel)
-	return m.editQuery()
+	if strings.TrimSpace(buffer.editor.Value()) == "" {
+		buffer.editor.SetValue(objectQuery(m.active.Provider, object, min(provider.DefaultRows, m.maxRows)))
+	}
+	if buffer != m.workspaceBuffer {
+		return m.activateBuffer(buffer)
+	}
+	return m.focus(editorPanel)
 }
 
 func objectQuery(engine string, object provider.Object, limit int) string {
@@ -527,12 +573,15 @@ func objectQuery(engine string, object provider.Object, limit int) string {
 }
 
 func (m *Model) execute() tea.Cmd {
-	if m.session == nil {
-		m.status = "Connect to a database first"
+	if !m.bufferConnected() {
+		m.status = "Connect to this tab's profile from Explorer first"
 		return nil
 	}
+	if m.previewObject != nil {
+		return m.executePreview(*m.previewObject, min(provider.DefaultRows, m.maxRows))
+	}
 	if m.active.Provider == "mongodb" && m.database == "" {
-		m.status = "Open a database in the sidebar first"
+		m.status = "Select a database in Explorer, then open a query tab with Ctrl+T"
 		return nil
 	}
 	text := strings.TrimSpace(m.editor.Value())
@@ -557,6 +606,8 @@ func (m *Model) runQuery(text string, limit int, preview bool) tea.Cmd {
 }
 
 func (m *Model) loadResult(preview bool, source *recordSource, saved bool, load func(context.Context) (*provider.Result, error)) tea.Cmd {
+	buffer := m.workspaceBuffer
+	m.runningBuffer = buffer
 	label := "Running query"
 	if saved {
 		label = "Record saved; refreshing results"
@@ -571,7 +622,7 @@ func (m *Model) loadResult(preview bool, source *recordSource, saved bool, load 
 			if saved {
 				err = fmt.Errorf("record saved; could not refresh results: %w", err)
 			}
-			return finished{err: err}
+			return finished{buffer: buffer, err: err}
 		}
 		unit, count := "rows", len(result.Rows)
 		if result.Documents != nil {
@@ -584,7 +635,7 @@ func (m *Model) loadResult(preview bool, source *recordSource, saved bool, load 
 		if result.Message != "" {
 			status = result.Message
 		}
-		out := finished{hasResult: true, status: status, preview: preview}
+		out := finished{buffer: buffer, status: status, preview: preview}
 		if saved {
 			out.status = "Record saved · " + out.status
 		}
@@ -668,6 +719,19 @@ func (m *Model) updateForm(msg tea.KeyPressMsg) tea.Cmd {
 
 func (m *Model) updateDialog(key string) tea.Cmd {
 	dialog := m.dialog
+	if dialog == "close-buffer" {
+		if key == "y" {
+			buffer := m.pendingClose
+			m.pendingClose = nil
+			m.dialog = ""
+			return m.closeBuffer(buffer)
+		}
+		if key == "n" || key == "esc" {
+			m.pendingClose = nil
+			m.dialog = ""
+		}
+		return nil
+	}
 	if key == "esc" || key == "?" || (dialog == "remove" && key == "n") {
 		m.dialog = ""
 	}

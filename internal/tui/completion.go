@@ -43,7 +43,7 @@ WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema')
 ORDER BY t.table_schema, t.table_name, c.ordinal_position`
 
 func (m *Model) loadCompletionCatalog() tea.Cmd {
-	if m.active.Provider != "postgres" || m.session == nil || m.catalogRequests[m.database] != nil {
+	if m.active.Provider != "postgres" || !m.bufferConnected() || m.catalogRequests[m.database] != nil {
 		return nil
 	}
 	if _, loaded := m.catalog[m.database]; loaded {
@@ -72,7 +72,7 @@ func (m *Model) loadCompletionCatalog() tea.Cmd {
 }
 
 func (m *Model) completeKey(key string) (bool, tea.Cmd) {
-	if m.panel != editorPanel || !m.editing || m.active.Provider != "postgres" || m.editor.HasSelection() {
+	if m.panel != editorPanel || !m.editing || m.active.Provider != "postgres" || m.profile.ID != m.active.ID || m.editor.HasSelection() {
 		m.completion = nil
 		return false, nil
 	}
@@ -358,9 +358,9 @@ func (m *Model) completionView(content string) string {
 		}
 	}
 	box := strings.Split(paneBox(fmt.Sprintf("SQL suggestions (%d)", len(list.items)), strings.Join(items, "\n"), width, len(items), true), "\n")
-	x, y := m.rightOrigin(), 3
+	x, y := m.rightOrigin(), 3+tabRow
 	if cursor := m.editor.Cursor(); cursor != nil {
-		y = cursor.Position.Y + 3
+		y += cursor.Position.Y
 		if y+len(box) >= len(lines)-1 {
 			y -= len(box) + 2
 		}

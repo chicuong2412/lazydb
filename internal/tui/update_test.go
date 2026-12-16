@@ -84,9 +84,10 @@ func TestVisualQueryRunsSelection(t *testing.T) {
 	m.session = session
 	m.editor.SetValue("SELECT 1;\nSELECT 2;")
 	m.focus(editorPanel)
-	if !m.visual || m.editing {
-		t.Fatal("focusing Query should start in Visual mode")
+	if m.visual || m.editing {
+		t.Fatal("focusing Query should start in Normal mode")
 	}
+	m.shortcut("v")
 	for range len("SELECT 2;") {
 		m.shortcut("h")
 	}
@@ -106,12 +107,13 @@ func TestVisualQueryRunsSelection(t *testing.T) {
 	}
 	m.shortcut("esc")
 	x := m.rightOrigin() + 2
-	m.Update(tea.MouseClickMsg{X: x, Y: 2, Button: tea.MouseLeft})
-	if !m.visual || m.editing {
-		t.Fatal("clicking Query should start in Visual mode")
+	y := 2 + tabRow
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	if m.visual || m.editing {
+		t.Fatal("clicking Query should start in Normal mode")
 	}
-	m.Update(tea.MouseMotionMsg{X: x + len("SELECT 1;"), Y: 2, Button: tea.MouseLeft})
-	m.Update(tea.MouseReleaseMsg{X: x + len("SELECT 1;"), Y: 2, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x + len("SELECT 1;"), Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseReleaseMsg{X: x + len("SELECT 1;"), Y: y, Button: tea.MouseLeft})
 	if !m.visual || m.editor.SelectedText() != "SELECT 1;" {
 		t.Fatalf("mouse drag should select first statement: %q", m.editor.SelectedText())
 	}
@@ -266,6 +268,7 @@ func TestPreview(t *testing.T) {
 			branch.setObjects([]provider.Object{{Schema: "app", Name: `user"data`}}, tc.engine == "postgres")
 			m.branches = map[string]*databaseBranch{"app": branch}
 			m.editor.SetValue("existing draft")
+			draft := m.workspaceBuffer
 			if handled, cmd := m.shortcut("f6"); !handled || cmd != nil {
 				t.Fatal("F6 should require a selected object")
 			}
@@ -278,18 +281,97 @@ func TestPreview(t *testing.T) {
 			if want := (provider.Query{Database: "app", Text: tc.query, MaxRows: tc.limit}); session.query != want {
 				t.Fatalf("query = %+v; want %+v", session.query, want)
 			}
-			if m.editor.Value() != "existing draft" || m.panel != resultsPanel {
-				t.Fatal("preview should focus results and preserve the draft")
+			preview := m.workspaceBuffer
+			if preview == draft || draft.editor.Value() != "existing draft" || m.panel != resultsPanel {
+				t.Fatal("preview should focus results in a separate tab and preserve the draft")
+			}
+			_, reopen := m.shortcut("f6")
+			m.Update(reopen())
+			if m.workspaceBuffer != preview || len(m.buffers) != 2 {
+				t.Fatal("previewing the same table should reuse its tab")
 			}
 			handled, cmd = m.shortcut("s")
-			if !handled || cmd == nil || m.editor.Value() != tc.query {
-				t.Fatal("s should put the generated query in Query and execute it")
+			if !handled || cmd == nil || m.editor.Value() != tc.query || len(m.buffers) != 3 {
+				t.Fatal("s should create a query tab and execute the generated query")
 			}
 			m.Update(cmd())
 			if session.query.Text != m.editor.Value() {
 				t.Fatal("s should execute the same query it puts in Query")
 			}
 		})
+	}
+}
+
+func TestQueryTabsKeepDraftsAndRouteBackgroundResults(t *testing.T) {
+	profile := connection.Profile{ID: "server", Name: "Server", Provider: "postgres", Database: "app"}
+	m := New(connection.Manager{}, []connection.Profile{profile}, 100, 1000)
+	m.resize(42, 15)
+	m.active, m.profile, m.database = profile, profile, profile.Database
+	session := &editableQuerySession{value: "from app"}
+	m.session = session
+	m.focus(editorPanel)
+	m.editor.SetValue("SELECT * FROM users;")
+	m.shortcut("v")
+	m.moveQueryCursor("left")
+	first, selection := m.workspaceBuffer, m.editor.SelectedText()
+	_, run := m.Update(tea.KeyPressMsg{Code: tea.KeyF5})
+	m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	second := m.workspaceBuffer
+	if first == second || m.database != "app" || m.editor.Value() != "" || m.visual || m.editing {
+		t.Fatal("Ctrl+T must open a blank tab in Normal mode for the same database while a query is running")
+	}
+	m.editor.SetValue("draft in tab two")
+	m.Update(run())
+	if m.workspaceBuffer != second || len(m.resultLines) != 0 || session.queries[0].Database != "app" {
+		t.Fatal("background query must keep its target and leave the visible tab alone")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyLeft, Mod: tea.ModCtrl})
+	if m.workspaceBuffer != first || m.editor.SelectedText() != selection ||
+		len(m.resultLines) != 1 || !strings.Contains(m.resultLines[0], "from app") {
+		t.Fatal("previous tab must restore the selection and show its own query result")
+	}
+	if view := m.View(); strings.Count(view.Content, "\n")+1 != m.height ||
+		view.Cursor == nil || view.Cursor.Position.Y != 3 {
+		t.Fatal("tabs must fit the terminal and offset the editor cursor")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModCtrl})
+	if m.workspaceBuffer != second || m.editor.Value() != "draft in tab two" {
+		t.Fatal("next tab must restore the second draft")
+	}
+	m.Update(tea.KeyPressMsg{Code: 'w', Mod: tea.ModCtrl})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.workspaceBuffer != second || len(m.buffers) != 2 {
+		t.Fatal("canceling close must keep the draft")
+	}
+	m.Update(tea.KeyPressMsg{Code: 'w', Mod: tea.ModCtrl})
+	m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if m.workspaceBuffer != first || len(m.buffers) != 1 {
+		t.Fatal("confirming close must return to the remaining tab")
+	}
+}
+
+func TestClickTabCloseKeepsOtherTabActive(t *testing.T) {
+	m := New(connection.Manager{}, nil, 100, 1000)
+	m.resize(100, 20)
+	first := m.workspaceBuffer
+	first.editor.SetValue("draft")
+	m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	second := m.workspaceBuffer
+	clickFirstClose := func() {
+		x := m.rightOrigin() + ansi.StringWidth(m.tabStrip()[0].label)
+		m.Update(tea.MouseClickMsg{X: x, Y: tabRow, Button: tea.MouseLeft})
+	}
+	clickFirstClose()
+	if m.pendingClose != first || m.workspaceBuffer != second || len(m.buffers) != 2 {
+		t.Fatal("clicking an inactive tab's close button must ask before discarding its draft")
+	}
+	m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if len(m.buffers) != 1 || m.workspaceBuffer != second {
+		t.Fatal("closing an inactive tab must keep the current tab active")
+	}
+	clickFirstClose()
+	if len(m.buffers) != 1 || m.workspaceBuffer == second {
+		t.Fatal("closing the last tab must replace it with a blank query")
 	}
 }
 
@@ -308,7 +390,7 @@ func TestQueryUsesSingleTerminalCursor(t *testing.T) {
 	m.editor.SetValue("SELECT 1;")
 	m.editQuery()
 	view := m.View()
-	if view.Cursor == nil || view.Cursor.Position.X != m.rightOrigin()+2+len("SELECT 1;") || view.Cursor.Position.Y != 2 {
+	if view.Cursor == nil || view.Cursor.Position.X != m.rightOrigin()+2+len("SELECT 1;") || view.Cursor.Position.Y != 2+tabRow {
 		t.Fatalf("expected terminal cursor at end of first query line: %+v", view.Cursor)
 	}
 	if strings.Contains(view.Content, "\x1b[7m") {
@@ -352,7 +434,7 @@ func (s *browseSession) ListObjects(_ context.Context, database string) ([]provi
 }
 
 func TestSidebarLoadsOnExpansion(t *testing.T) {
-	p := connection.Profile{ID: "server", Name: "Server", Provider: "postgres"}
+	p := connection.Profile{ID: "server", Name: "Server", Provider: "postgres", Database: "app"}
 	m := New(connection.Manager{}, []connection.Profile{p}, 100, 1000)
 	m.resize(42, 15)
 	s := &browseSession{}
@@ -369,9 +451,19 @@ func TestSidebarLoadsOnExpansion(t *testing.T) {
 		}
 	}
 	click(5) // other
-	if m.database != "other" || s.loads != 1 || len(m.treeRows()) != 6 || s.descriptions != 0 {
-		t.Fatal("opening a database should load its objects and keep schemas collapsed")
+	if m.database != "app" || s.loads != 1 || len(m.treeRows()) != 6 || s.descriptions != 0 {
+		t.Fatal("opening a database should load its objects without retargeting the query tab")
 	}
+	tabs := ansi.Strip(m.tabsView())
+	add := strings.LastIndex(tabs, "+")
+	if add < 0 {
+		t.Fatal("the tab bar should show an add button")
+	}
+	m.Update(tea.MouseClickMsg{X: m.rightOrigin() + ansi.StringWidth(tabs[:add]), Y: tabRow, Button: tea.MouseLeft})
+	if m.database != "other" {
+		t.Fatal("opening a new query from Explorer should target the selected database")
+	}
+	m.Update(tea.KeyPressMsg{Code: 'w', Mod: tea.ModCtrl})
 	click(7) // public
 	if len(m.treeRows()) != 7 || m.treeRows()[6].object.Name != "other_users" {
 		t.Fatal("opening a schema should reveal its objects")
@@ -498,7 +590,7 @@ func TestResultsFollowSelectedCell(t *testing.T) {
 		t.Fatal("moving down should follow the selection and stop at the last row")
 	}
 	m.setResult(renderResult(result))
-	m.tapResultCell(tea.Mouse{X: m.sideWidth + 3, Y: m.editorHeight + 6})
+	m.tapResultCell(tea.Mouse{X: m.sideWidth + 3, Y: m.resultsTop() + 3})
 	if m.cellRow != 2 || m.cellColumn != 0 {
 		t.Fatal("tapping a visible data cell should select it")
 	}

@@ -3,13 +3,21 @@ package tui
 import (
 	"fmt"
 	"strings"
+
+	"github.com/charmbracelet/x/ansi"
 )
+
+const editResultButton = "[Edit]"
+
+func (m *Model) canEditResult() bool {
+	return m.bufferConnected() && m.recordSource != nil && len(m.resultLines) > 0
+}
 
 func (m *Model) pageCount() int {
 	return max(1, (len(m.resultLines)+m.pageSize-1)/m.pageSize)
 }
 
-func (m *Model) showPage() {
+func (m *workspaceBuffer) showPage() {
 	start := m.page * m.pageSize
 	lines := m.resultLines[start:min(start+m.pageSize, len(m.resultLines))]
 	if len(m.resultColumns) > 0 {
@@ -48,7 +56,13 @@ func (m *Model) pagerView() string {
 	if m.page+1 == m.pageCount() {
 		next = muted
 	}
-	return previous.Render("[‹]") + " " + next.Render("[›]") + " " + accent.Render(fmt.Sprintf("[%3d]", m.pageSize)) + fmt.Sprintf(" %d/%d", m.page+1, m.pageCount())
+	pager := previous.Render("[‹]") + " " + next.Render("[›]") + " " + accent.Render(fmt.Sprintf("[%3d]", m.pageSize)) + fmt.Sprintf(" %d/%d", m.page+1, m.pageCount())
+	if m.canEditResult() {
+		buttonStart := m.rightWidth - len(editResultButton)
+		pager = ansi.Truncate(pager, buttonStart-1, "…")
+		pager += strings.Repeat(" ", buttonStart-ansi.StringWidth(pager)) + accent.Render(editResultButton)
+	}
+	return pager
 }
 
 func (m *Model) cellBounds() (start, end int) {

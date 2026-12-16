@@ -12,9 +12,14 @@ type scrollGesture struct {
 }
 
 func (m *Model) updateMouse(msg tea.MouseMsg) tea.Cmd {
-	if m.recordEdit != nil && m.dialog == "record" && m.busy == "" && m.width >= 42 && m.height >= 15 {
-		m.updateRecordMouse(msg)
-		return nil
+	if m.recordEdit != nil && m.busy == "" && m.width >= 42 && m.height >= 15 {
+		return m.updateRecordMouse(msg)
+	}
+	if m.width >= 42 && m.height >= 15 && m.form == nil && m.dialog == "" &&
+		(m.busy == "" || m.runningBuffer != nil) {
+		if click, ok := msg.(tea.MouseClickMsg); ok && click.Button == tea.MouseLeft && click.Y == tabRow && click.X >= m.rightOrigin() {
+			return m.clickTab(click.X - m.rightOrigin())
+		}
 	}
 	if m.width < 42 || m.height < 15 || m.form != nil || m.dialog != "" || m.busy != "" {
 		m.gesture = nil
@@ -32,9 +37,10 @@ func (m *Model) updateMouse(msg tea.MouseMsg) tea.Cmd {
 		pane := m.mousePane(pos)
 		cmd := m.focus(pane)
 		if pane == editorPanel {
-			if pos.Y >= 2 && pos.Y < m.editorHeight+2 {
+			top := 2 + tabRow
+			if pos.Y >= top && pos.Y < m.editorHeight+top {
 				m.gesture = &scrollGesture{pane: pane, x: pos.X, y: pos.Y}
-				m.editor.BeginSelection(pos.X-m.rightOrigin()-1, pos.Y-2)
+				m.editor.BeginSelection(pos.X-m.rightOrigin()-1, pos.Y-top)
 			}
 			return cmd
 		}
@@ -48,7 +54,7 @@ func (m *Model) updateMouse(msg tea.MouseMsg) tea.Cmd {
 		if g := m.gesture; g != nil && (pos.X != g.x || pos.Y != g.y) {
 			g.moved = true
 			if g.pane == editorPanel {
-				m.editor.ExtendSelection(pos.X-m.rightOrigin()-1, pos.Y-2)
+				m.editor.ExtendSelection(pos.X-m.rightOrigin()-1, pos.Y-2-tabRow)
 			} else if g.track {
 				m.scrollToPointer(g.pane, pos)
 			} else {
@@ -72,7 +78,7 @@ func (m *Model) updateMouse(msg tea.MouseMsg) tea.Cmd {
 			return m.tapSidebar(pos.Y)
 		}
 		if g != nil && g.pane == resultsPanel && !g.track && !g.moved && pos.X == g.x && pos.Y == g.y {
-			m.tapResultCell(pos)
+			return m.tapResultCell(pos)
 		}
 	case tea.MouseWheelMsg:
 		if pos.Y < 1 || pos.Y > m.height-3 {
@@ -93,10 +99,12 @@ func (m *Model) updateMouse(msg tea.MouseMsg) tea.Cmd {
 	return nil
 }
 
-func (m *Model) tapResultCell(pos tea.Mouse) {
+func (m *Model) tapResultCell(pos tea.Mouse) tea.Cmd {
 	if pos.Y == m.height-4 && len(m.resultLines) > 0 {
 		x := pos.X - m.rightOrigin() - 1
 		switch {
+		case m.canEditResult() && x >= m.rightWidth-len(editResultButton) && x < m.rightWidth:
+			return m.openRecordEditor()
 		case x >= 0 && x < 3:
 			m.changePage(-1)
 		case x >= 4 && x < 7:
@@ -104,22 +112,23 @@ func (m *Model) tapResultCell(pos tea.Mouse) {
 		case x >= 8 && x < 13:
 			m.togglePageSize()
 		}
-		return
+		return nil
 	}
 	x, y := pos.X-m.rightOrigin()-1, pos.Y-m.resultsTop()-1
 	if x < 0 || x >= m.rightWidth || y < 0 || y >= m.resultsHeight {
-		return
+		return nil
 	}
 	row := m.results.YOffset() + y
 	if row == 0 || row >= m.results.TotalLineCount() {
-		return
+		return nil
 	}
 	for column, end := range m.resultColumns {
 		if x+m.results.XOffset() < end {
 			m.selectCell(row, column)
-			return
+			break
 		}
 	}
+	return nil
 }
 
 func (m *Model) mousePane(pos tea.Mouse) panel {
@@ -147,7 +156,7 @@ func (m *Model) tapSidebar(y int) tea.Cmd {
 		if _, ok := m.session.(provider.ColumnLister); ok {
 			return m.toggleNode(node, !m.expanded(node))
 		}
-		m.useDatabase(node.database)
+		m.bindFirstMongoDatabase(node.database)
 	}
 	return nil
 }

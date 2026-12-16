@@ -185,7 +185,7 @@ func (m *Model) toggleNode(node treeNode, open bool) tea.Cmd {
 		}
 		branch.open = open
 		if open {
-			m.useDatabase(node.database)
+			m.bindFirstMongoDatabase(node.database)
 			if !branch.loaded {
 				return m.loadObjects(node.database)
 			}
@@ -195,13 +195,13 @@ func (m *Model) toggleNode(node treeNode, open bool) tea.Cmd {
 	case schemaNode:
 		m.branches[node.database].schemaOpen[node.schema] = open
 		if open {
-			m.useDatabase(node.database)
+			m.bindFirstMongoDatabase(node.database)
 		}
 	case objectNode:
-		m.useDatabase(node.database)
+		m.bindFirstMongoDatabase(node.database)
 		lister, ok := m.session.(provider.ColumnLister)
 		if !ok {
-			return m.selectObject(node.object)
+			return m.selectObject(node.database, node.object)
 		}
 		branch := m.branches[node.database]
 		table := branch.tables[node.object]
@@ -228,10 +228,9 @@ func (m *Model) loadColumns(lister provider.ColumnLister, node treeNode) tea.Cmd
 	})
 }
 
-func (m *Model) useDatabase(database string) {
-	if m.database != database {
+func (m *Model) bindFirstMongoDatabase(database string) {
+	if m.bufferConnected() && m.active.Provider == "mongodb" && m.database == "" {
 		m.database = database
-		m.setResult("", nil)
 		m.status = "Using database " + database
 	}
 }
